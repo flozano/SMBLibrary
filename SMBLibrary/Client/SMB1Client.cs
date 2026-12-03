@@ -275,8 +275,12 @@ namespace SMBLibrary.Client
                 byte[] proofStr = null;
                 if (authenticationMethod == AuthenticationMethod.NTLMv1)
                 {
+#if ENABLE_NTLMV1
                     request.OEMPassword = NTLMCryptography.ComputeLMv1Response(m_serverChallenge, password);
                     request.UnicodePassword = NTLMCryptography.ComputeNTLMv1Response(m_serverChallenge, password);
+#else
+                    throw new NotSupportedException("NTLM v1 support has not been enabled");
+#endif
                 }
                 else if (authenticationMethod == AuthenticationMethod.NTLMv1ExtendedSessionSecurity)
                 {
@@ -304,8 +308,10 @@ namespace SMBLibrary.Client
                     if (m_isLoggedIn)
                     {
                         m_userID = reply.Header.UID;
-                        m_sessionKey = (authenticationMethod == AuthenticationMethod.NTLMv1) ?
-                            new MD4().GetByteHashFromBytes(NTLMCryptography.NTOWFv1(password)) :
+                        m_sessionKey =
+#if ENABLE_NTLMV1
+                            (authenticationMethod == AuthenticationMethod.NTLMv1) ? new MD4().GetByteHashFromBytes(NTLMCryptography.NTOWFv1(password)) :
+#endif
                             new HMACMD5(NTLMCryptography.NTOWFv2(password, userName, domainName)).ComputeHash(proofStr);
                     }
                     return reply.Header.Status;
@@ -740,6 +746,14 @@ namespace SMBLibrary.Client
                     result--;
                 }
                 return result;
+            }
+        }
+
+        public SMBTransportType Transport
+        {
+            get
+            {
+                return m_transport;
             }
         }
 

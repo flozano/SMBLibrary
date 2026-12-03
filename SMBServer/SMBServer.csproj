@@ -4,7 +4,7 @@
     <OutputType>WinExe</OutputType>
     <Copyright>Copyright © Tal Aloni 2014-2026</Copyright>
     <AssemblyName>SMBServer</AssemblyName>
-    <Version>101.5.7</Version>
+    <Version>101.5.8</Version>
     <RootNamespace>SMBServer</RootNamespace>
     <UseWindowsForms>true</UseWindowsForms>
     <TargetFramework>net10.0</TargetFramework>
