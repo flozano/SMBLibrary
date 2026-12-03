@@ -11,6 +11,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using SMBLibrary.Client.Authentication;
+using SMBLibrary.Client.DFS;
 using SMBLibrary.NetBios;
 using SMBLibrary.SMB2;
 using Utilities;
@@ -37,6 +38,7 @@ namespace SMBLibrary.Client
         private ConnectionState m_connectionState;
         private int m_responseTimeoutInMilliseconds;
         private bool m_enableSMB311Support = false;
+        private bool m_resolveDfsNamespace = true;
 
         private object m_incomingQueueLock = new object();
         private List<SMB2Command> m_incomingQueue = new List<SMB2Command>();
@@ -61,6 +63,8 @@ namespace SMBLibrary.Client
         private byte[] m_preauthIntegrityHashValue; // SMB 3.1.1
         private ushort m_availableCredits = 1;
         private bool m_connectionSupportsMultiCredit = false;
+        private IAuthenticationClient m_authenticationClient;
+        private Dictionary<ulong, KeyValuePair<OnNotifyChangeCompleted, object>> m_asyncIDToNotifyChangeHandler = new Dictionary<ulong, KeyValuePair<OnNotifyChangeCompleted, object>>();
 
         public SMB2Client() : this(DefaultResponseTimeoutInMilliseconds)
         {
@@ -74,10 +78,20 @@ namespace SMBLibrary.Client
         {
         }
 
-        public SMB2Client(int responseTimeoutInMilliseconds, bool enableSMB311Support)
+        public SMB2Client(int responseTimeoutInMilliseconds, bool enableSMB311Support) : this(responseTimeoutInMilliseconds, enableSMB311Support, true)
+        {
+        }
+
+        /// <param name="resolveDfsNamespace">
+        /// Request a DFS referral for a share before connecting to it, and tree connect to the
+        /// namespace server the referral names. When false, every tree connect goes to the server
+        /// this client is connected to. Referrals below a namespace root are followed either way.
+        /// </param>
+        public SMB2Client(int responseTimeoutInMilliseconds, bool enableSMB311Support, bool resolveDfsNamespace)
         {
             m_responseTimeoutInMilliseconds = responseTimeoutInMilliseconds;
             m_enableSMB311Support = enableSMB311Support;
+            m_resolveDfsNamespace = resolveDfsNamespace;
         }
 
         /// <param name="serverName">
@@ -288,7 +302,7 @@ namespace SMBLibrary.Client
 
         public NTStatus Login(string domainName, string userName, string password, AuthenticationMethod authenticationMethod)
         {
-            string spn = string.Format("cifs/{0}", m_serverName);
+            string spn = CreateSpn(m_serverName);
             NTLMAuthenticationClient authenticationClient = new NTLMAuthenticationClient(domainName, userName, password, spn, authenticationMethod);
             return Login(authenticationClient);
         }
@@ -345,6 +359,7 @@ namespace SMBLibrary.Client
                 {
                     m_sessionID = response.Header.SessionID;
                     m_sessionKey = authenticationClient.GetSessionKey();
+                    m_authenticationClient = authenticationClient;
                     SessionFlags sessionFlags = finalSessionSetupResponse.SessionFlags;
                     m_isGuestSession = (sessionFlags & SessionFlags.IsGuest) > 0;
                     if ((sessionFlags & SessionFlags.IsGuest) > 0)
@@ -396,6 +411,34 @@ namespace SMBLibrary.Client
             return connectionTerminated ? NTStatus.STATUS_INVALID_SMB : NTStatus.STATUS_IO_TIMEOUT;
         }
 
+        /// <summary>
+        /// Releases a connection that is being abandoned, without reporting how it went. Neither
+        /// call may throw: connections opened while following DFS referrals are released during a
+        /// tree connect, where an exception would surface on a path that has never thrown.
+        /// </summary>
+        internal void LogoffAndDisconnect()
+        {
+            try
+            {
+                Logoff();
+            }
+            catch
+            {
+                // Logoff can also fail when a timed-out request consumed the last SMB credit.
+            }
+            finally
+            {
+                try
+                {
+                    Disconnect();
+                }
+                catch
+                {
+                    // Socket.Disconnect throws once the socket is gone
+                }
+            }
+        }
+
         public List<string> ListShares(out NTStatus status)
         {
             if (!m_isConnected || !m_isLoggedIn)
@@ -403,7 +446,8 @@ namespace SMBLibrary.Client
                 throw new InvalidOperationException("A login session must be successfully established before retrieving share list");
             }
 
-            ISMBFileStore namedPipeShare = TreeConnect("IPC$", out status);
+            // IPC$ is never a DFS namespace, so there is nothing to resolve.
+            ISMBFileStore namedPipeShare = TreeConnect("IPC$", false, out status);
             if (namedPipeShare == null)
             {
                 return null;
@@ -416,9 +460,31 @@ namespace SMBLibrary.Client
 
         public ISMBFileStore TreeConnect(string shareName, out NTStatus status)
         {
+            return TreeConnect(shareName, m_resolveDfsNamespace, out status);
+        }
+
+        /// <param name="resolveDfsNamespace">
+        /// Request a DFS referral for the share before connecting, and connect to the namespace
+        /// server it names. Suppressed while already resolving one, so a referral cannot chain
+        /// indefinitely.
+        /// </param>
+        internal ISMBFileStore TreeConnect(string shareName, bool resolveDfsNamespace, out NTStatus status)
+        {
             if (!m_isConnected || !m_isLoggedIn)
             {
                 throw new InvalidOperationException("A login session must be successfully established before connecting to a share");
+            }
+
+            if (resolveDfsNamespace)
+            {
+                // [MS-DFSC] The share may name a DFS namespace rather than a share on this host.
+                // Anything short of a referral naming another server returns null and leaves the
+                // direct tree connect below to answer, as it did before any of this was attempted.
+                ISMBFileStore namespaceStore = DfsNamespaceResolver.TryResolveNamespace(this, m_serverName, shareName, out status);
+                if (namespaceStore != null)
+                {
+                    return namespaceStore;
+                }
             }
 
             string sharePath = String.Format(@"\\{0}\{1}", m_serverName, shareName);
@@ -432,7 +498,13 @@ namespace SMBLibrary.Client
                 if (response.Header.Status == NTStatus.STATUS_SUCCESS && response is TreeConnectResponse treeConnectResponse)
                 {
                     bool encryptShareData = (treeConnectResponse.ShareFlags & ShareFlags.EncryptData) > 0;
-                    return new SMB2FileStore(this, response.Header.TreeID, m_encryptSessionData || encryptShareData);
+                    SMB2FileStore fileStore = new SMB2FileStore(this, response.Header.TreeID, m_encryptSessionData || encryptShareData);
+                    if ((treeConnectResponse.ShareFlags & ShareFlags.DfsRoot) > 0)
+                    {
+                        // [MS-DFSC] The share is a DFS namespace root; wrap the file store so that DFS referrals are followed transparently.
+                        return new SMB2DfsFileStore(this, m_serverName, shareName, fileStore);
+                    }
+                    return fileStore;
                 }
             }
             else
@@ -554,7 +626,8 @@ namespace SMBLibrary.Client
             if (packet is SessionMessagePacket)
             {
                 byte[] messageBytes;
-                if (m_dialect >= SMB2Dialect.SMB300 && SMB2TransformHeader.IsTransformHeader(packet.Trailer, 0))
+                bool isEncrypted = m_dialect >= SMB2Dialect.SMB300 && SMB2TransformHeader.IsTransformHeader(packet.Trailer, 0);
+                if (isEncrypted)
                 {
                     SMB2TransformHeader transformHeader = new SMB2TransformHeader(packet.Trailer, 0);
                     byte[] encryptedMessage = ByteReader.ReadBytes(packet.Trailer, SMB2TransformHeader.Length, (int)transformHeader.OriginalMessageSize);
@@ -611,12 +684,18 @@ namespace SMBLibrary.Client
                 if (command.Header.MessageID != 0xFFFFFFFFFFFFFFFF || command.Header.Command == SMB2CommandName.OplockBreak)
                 {
                     bool isInterimResponse = ((command.Header.Flags & SMB2PacketHeaderFlags.AsyncCommand) != 0) && command.Header.Status == NTStatus.STATUS_PENDING;
-                    bool shouldBeSigned = m_isLoggedIn && m_signingRequired && !m_encryptSessionData && !isInterimResponse;
+                    bool shouldBeSigned = m_isLoggedIn && m_signingRequired && !isEncrypted && !isInterimResponse;
 
                     // [MS-SMB2] 3.2.5.1.3 If signature verification fails, the client MUST discard the received message. The client MAY also choose to disconnect the connection
                     if (shouldBeSigned && !SMB2Cryptography.VerifySignature(messageBytes, m_dialect, m_signingKey))
                     {
                         Log("Invalid SMB2 response signature");
+                        return;
+                    }
+
+                    if (command.Header.IsAsync && command is ChangeNotifyResponse changeNotifyResponse)
+                    {
+                        ProcessChangeNotifyResponse(changeNotifyResponse);
                         return;
                     }
 
@@ -651,6 +730,11 @@ namespace SMBLibrary.Client
 
         internal SMB2Command WaitForCommand(ulong messageID, out bool connectionTerminated)
         {
+            return WaitForCommand(messageID, false, out connectionTerminated);
+        }
+
+        internal SMB2Command WaitForCommand(ulong messageID, bool returnInterimResponse, out bool connectionTerminated)
+        {
             connectionTerminated = false;
             Stopwatch stopwatch = new Stopwatch();
             stopwatch.Start();
@@ -665,7 +749,7 @@ namespace SMBLibrary.Client
                         if (command.Header.MessageID == messageID)
                         {
                             m_incomingQueue.RemoveAt(index);
-                            if (command.Header.IsAsync && command.Header.Status == NTStatus.STATUS_PENDING)
+                            if (!returnInterimResponse && command.Header.IsAsync && command.Header.Status == NTStatus.STATUS_PENDING)
                             {
                                 index--;
                                 continue;
@@ -696,6 +780,40 @@ namespace SMBLibrary.Client
             }
 
             return null;
+        }
+
+        internal void RegisterNotifyChange(ulong asyncID, OnNotifyChangeCompleted onNotifyChangeCompleted, object context)
+        {
+            lock (m_asyncIDToNotifyChangeHandler)
+            {
+                m_asyncIDToNotifyChangeHandler[asyncID] = new KeyValuePair<OnNotifyChangeCompleted, object>(onNotifyChangeCompleted, context);
+            }
+        }
+
+        internal void RemoveNotifyChangeRegistration(ulong asyncID)
+        {
+            lock (m_asyncIDToNotifyChangeHandler)
+            {
+                m_asyncIDToNotifyChangeHandler.Remove(asyncID);
+            }
+        }
+
+        private void ProcessChangeNotifyResponse(ChangeNotifyResponse response)
+        {
+            lock (m_asyncIDToNotifyChangeHandler)
+            {
+                if (m_asyncIDToNotifyChangeHandler.TryGetValue(response.Header.AsyncID, out KeyValuePair<OnNotifyChangeCompleted, object> onNotifyChangeHandler))
+                {
+                    m_asyncIDToNotifyChangeHandler.Remove(response.Header.AsyncID);
+                    OnNotifyChangeCompleted onNotifyChangeCompleted = onNotifyChangeHandler.Key;
+                    object context = onNotifyChangeHandler.Value;
+                    onNotifyChangeCompleted(response.Header.Status, response.OutputBuffer, context);
+                }
+                else
+                {
+                    Log($"ChangeNotify response contains unexpected AsyncID: {response.Header.AsyncID}");
+                }
+            }
         }
 
         private void Log(string message)
@@ -762,7 +880,9 @@ namespace SMBLibrary.Client
                 }
             }
             TrySendCommand(m_clientSocket, request, encryptData ? m_encryptionKey : null);
-            if (!m_connectionSupportsMultiCredit)
+            // For NegotiateRequest it is possible that at this point the response was
+            // already received and m_connectionSupportsMultiCredit is set to true.
+            if (!m_connectionSupportsMultiCredit || request is NegotiateRequest)
             {
                 m_messageID++;
             }
@@ -811,6 +931,14 @@ namespace SMBLibrary.Client
             get
             {
                 return m_maxWriteSize;
+            }
+        }
+
+        public SMBTransportType Transport
+        {
+            get
+            {
+                return m_transport;
             }
         }
 
@@ -871,6 +999,47 @@ namespace SMBLibrary.Client
             {
                 m_isConnected = false;
             }
+        }
+
+        private static string CreateSpn(string serverAddress)
+        {
+            return $"cifs/{serverAddress}";
+        }
+
+        /// <summary>
+        /// Connects to a DFS referral target server and logs in by reusing this client's authentication client,
+        /// rebinding its security context to the target server (see IAuthenticationClient.ResetSecurityContext).
+        /// </summary>
+        internal SMB2Client ConnectAndLoginToDfsTarget(string serverName)
+        {
+            if (m_authenticationClient == null)
+            {
+                return null;
+            }
+
+            SMB2Client targetClient = new SMB2Client(m_responseTimeoutInMilliseconds, m_enableSMB311Support, m_resolveDfsNamespace);
+            try
+            {
+                if (!targetClient.Connect(serverName, m_transport))
+                {
+                    return null;
+                }
+            }
+            catch
+            {
+                // Connect throws when the server name cannot be resolved
+                return null;
+            }
+
+            m_authenticationClient.ResetSecurityContext(CreateSpn(serverName));
+            NTStatus loginStatus = targetClient.Login(m_authenticationClient);
+            if (loginStatus != NTStatus.STATUS_SUCCESS)
+            {
+                targetClient.Disconnect();
+                return null;
+            }
+
+            return targetClient;
         }
     }
 }
